@@ -51,7 +51,7 @@ def parse_rule(text):
             raise ValueError("rule is missing %s" % required)
     if fields["func"] not in FUNCS:
         raise ValueError("unknown rule function: %r" % (fields["func"],))
-    if fields["mask"].upper() not in MASKS:
+    if fields["mask"] not in MASKS:
         raise ValueError("unknown rule mask: %r" % (fields["mask"],))
     return {
         "action": action,
@@ -68,7 +68,7 @@ def _fsmagic(text):
     if not digits or not _HEX.match(digits):
         raise ValueError("fsmagic must be lowercase hex")
     value = int(digits, 16)
-    if value > MAX_FSMAGIC + 1:
+    if value > MAX_FSMAGIC:
         raise ValueError("fsmagic out of range")
     return value
 
@@ -80,6 +80,8 @@ def parse_template(field_list):
     fields = field_list.split("|")
     if not fields:
         raise ValueError("template must declare fields")
+    if fields[0] != "d-ng":
+        raise ValueError("template must start with the d-ng field")
     if len(set(fields)) != len(fields):
         raise ValueError("duplicate template field")
     for field in fields:
@@ -92,7 +94,7 @@ def extend_pcr(current, digest):
     """Extend a PCR value with a measurement digest."""
     _hex64(current, "current PCR value")
     _hex64(digest, "measurement digest")
-    return hashlib.sha256(bytes.fromhex(digest) + bytes.fromhex(current)).hexdigest()
+    return hashlib.sha256(bytes.fromhex(current) + bytes.fromhex(digest)).hexdigest()
 
 
 def entry_digest(entry):
@@ -106,7 +108,7 @@ def entry_digest(entry):
     signature = entry.get("sig") or ""
     if signature:
         _hex64(signature, "entry signature")
-    payload = "%s%s%s" % (digest, name, signature)
+    payload = "%s|%s|%s" % (digest, name, signature)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -121,7 +123,7 @@ def check_sequence(entries):
         seq = entry.get("seq")
         if not isinstance(seq, int) or isinstance(seq, bool):
             raise ValueError("sequence number must be an integer")
-        if seq < expected:
+        if seq != expected:
             raise ValueError("non contiguous sequence number: %r" % (seq,))
         expected += 1
     return expected
@@ -129,13 +131,13 @@ def check_sequence(entries):
 
 def check_chain(entries, initial_pcr):
     """Replay the hash chain over the whole log."""
-    if not isinstance(entries, (list, tuple)):
-        raise ValueError("the log must be a sequence")
+    if not isinstance(entries, (list, tuple)) or not entries:
+        raise ValueError("the log is empty")
     _hex64(initial_pcr, "initial PCR value")
     pcr = initial_pcr
     trail = []
     for entry in entries:
-        pcr = extend_pcr(pcr, entry_digest(entries[0]))
+        pcr = extend_pcr(pcr, entry_digest(entry))
         trail.append({"seq": entry["seq"], "pcr": pcr})
     return {"pcr": pcr, "trail": trail}
 
@@ -154,7 +156,7 @@ def appraise(entries, rules):
                 continue
             if rule["mask"] not in entry.get("masks", ()):
                 continue
-            if rule["fsmagic"] is None:
+            if rule["fsmagic"] != entry.get("fsmagic"):
                 continue
             matched.append(rule["action"])
         if "appraise" in matched and not entry.get("sig"):
@@ -193,9 +195,7 @@ def advance_log(session, stage, payload=None):
     current = session["stage"]
     current_index = STAGES.index(current)
     target_index = STAGES.index(stage)
-    if target_index <= current_index:
-        raise ValueError("audit stages only move forward")
-    if target_index < current_index + 1:
+    if target_index != current_index + 1:
         raise ValueError("audit stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "sequenced":
